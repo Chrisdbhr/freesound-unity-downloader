@@ -1,0 +1,18 @@
+{
+  "name": "com.nullcomma.freesounddownloader",
+  "version": "1.0.0",
+  "displayName": "Freesound Unity Downloader",
+  "description": "A powerful Unity Editor extension to search, preview, crop, and download sounds directly from Freesound.org using seamless OAuth and FFMPEG integration.",
+  "unity": "2020.1",
+  "keywords": [
+    "audio",
+    "freesound",
+    "downloader",
+    "editor",
+    "tool"
+  ],
+  "author": {
+    "name": "Chris - nullcomma.com",
+    "url": "https://nullcomma.com"
+  }
+}
