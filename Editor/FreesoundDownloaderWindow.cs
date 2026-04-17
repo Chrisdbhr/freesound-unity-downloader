@@ -1,13 +1,12 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Text.RegularExpressions;
-using System.Collections.Generic;
 using System.Threading.Tasks;
+using UnityEditor;
 using UnityEngine;
 using UnityEngine.Networking;
-using UnityEditor;
-using System.Diagnostics;
-
 using Debug = UnityEngine.Debug;
 
 namespace Moomory.Editor.Freesound
@@ -22,33 +21,39 @@ namespace Moomory.Editor.Freesound
         private const string PrefsAccessToken = "FreesoundTool_Access_Token";
         private const string PrefsDownloadPath = "FreesoundTool_Download_Path";
         private const string PrefsFfmpegPath = "FreesoundTool_FFMPEG_Path";
-        
+
         private string accessToken = "";
         private string downloadPath = "Assets/";
         public string ffmpegPath = "";
-        
+        private bool disableUnityAudio = false;
+
+        private const string PrefsDisableUnityAudio = "FreesoundTool_Disable_Unity_Audio";
+
         private string searchQuery = "";
         private string searchFilter = "";
-        
+
         private FreesoundSearchResponse currentResponse;
         private bool isSearching = false;
         private string errorMessage = "";
         private string authMessage = "";
-        
+
         private int currentPage = 1;
         private const int RESULTS_PER_PAGE = 8;
-        
+
         private Vector2 scrollPosition;
 
         // Visuals & Playback
         private Dictionary<int, Texture2D> waveforms = new Dictionary<int, Texture2D>();
         private Dictionary<int, Vector2> cropRanges = new Dictionary<int, Vector2>();
-        
+
         // Preview Audio
         private AudioSource previewSource;
+        private Process ffplayProcess;
         private int currentlyPlayingId = -1;
         private bool isPreviewLoading = false;
         private Dictionary<int, AudioClip> previewCache = new Dictionary<int, AudioClip>();
+
+        private HashSet<UnityWebRequest> activeDownloads = new HashSet<UnityWebRequest>();
 
         // Tabs
         private int selectedTab = 0;
@@ -77,7 +82,8 @@ namespace Moomory.Editor.Freesound
             accessToken = EditorPrefs.GetString(PrefsAccessToken, "");
             downloadPath = EditorPrefs.GetString(PrefsDownloadPath, "Assets/");
             ffmpegPath = EditorPrefs.GetString(PrefsFfmpegPath, "");
-            
+            disableUnityAudio = EditorPrefs.GetBool(PrefsDisableUnityAudio, false);
+
             if (string.IsNullOrEmpty(ffmpegPath))
             {
                 string resolvedOutput = ResolveFfmpegFromPath();
@@ -87,7 +93,7 @@ namespace Moomory.Editor.Freesound
                     EditorPrefs.SetString(PrefsFfmpegPath, ffmpegPath);
                 }
             }
-            
+
             EditorApplication.update += EditorUpdate;
         }
 
@@ -96,10 +102,17 @@ namespace Moomory.Editor.Freesound
             EditorPrefs.SetString(PrefsAccessToken, accessToken);
             EditorPrefs.SetString(PrefsDownloadPath, downloadPath);
             EditorPrefs.SetString(PrefsFfmpegPath, ffmpegPath);
-            
+            EditorPrefs.SetBool(PrefsDisableUnityAudio, disableUnityAudio);
+
             EditorApplication.update -= EditorUpdate;
             StopPreview();
             isPollingAuth = false; // Kill polling loop
+
+            foreach (var req in activeDownloads)
+            {
+                if (req != null) req.Abort();
+            }
+            activeDownloads.Clear();
         }
 
         private string ResolveFfmpegFromPath()
@@ -163,7 +176,7 @@ namespace Moomory.Editor.Freesound
         private void DrawSettingsSection()
         {
             EditorGUILayout.LabelField("Freesound Authentication", EditorStyles.boldLabel);
-            
+
             // Seamless OAuth Setup
             EditorGUILayout.BeginHorizontal();
             if (string.IsNullOrEmpty(accessToken))
@@ -247,22 +260,46 @@ namespace Moomory.Editor.Freesound
                     EditorPrefs.SetString(PrefsFfmpegPath, ffmpegPath);
                 }
             }
-            if (GUILayout.Button("Auto Install (Win)", GUILayout.Width(120)))
+            if (GUILayout.Button("Auto Find from Env", GUILayout.Width(130)))
+            {
+                string path = ResolveFfmpegFromPath();
+                if (!string.IsNullOrEmpty(path))
+                {
+                    ffmpegPath = path;
+                    EditorPrefs.SetString(PrefsFfmpegPath, ffmpegPath);
+                }
+                else
+                {
+                    EditorUtility.DisplayDialog("FFMPEG", "Could not find FFMPEG in system PATH.", "OK");
+                }
+            }
+            if (GUILayout.Button("Install (Win)", GUILayout.Width(90)))
             {
                 InstallFfmpegWindows();
             }
             EditorGUILayout.EndHorizontal();
+
+            EditorGUI.BeginChangeCheck();
+            disableUnityAudio = EditorGUILayout.Toggle("Disable Unity Audio", disableUnityAudio);
+            if (EditorGUI.EndChangeCheck())
+            {
+                EditorPrefs.SetBool(PrefsDisableUnityAudio, disableUnityAudio);
+            }
+            if (disableUnityAudio)
+            {
+                EditorGUILayout.HelpBox("Unity Audio disabled. Previews will use ffplay (FFMPEG).", MessageType.Info);
+            }
         }
 
         private async void StartOAuthFlow()
         {
             if (isPollingAuth) return; // Already polling
-            
+
             isPollingAuth = true;
             string sessionId = System.Guid.NewGuid().ToString();
-            
+
             authMessage = "Waiting for browser authorization. Check your browser!";
-            
+
             // Direct user to freesound-api.nullcomma.com Proxy
             string authUrl = $"https://freesound-api.nullcomma.com/login?session={sessionId}";
             Application.OpenURL(authUrl);
@@ -290,7 +327,7 @@ namespace Moomory.Editor.Freesound
                         if (req.result == UnityWebRequest.Result.Success)
                         {
                             var response = JsonUtility.FromJson<AuthPollResponse>(req.downloadHandler.text);
-                            
+
                             if (response.status == "ready" && !string.IsNullOrEmpty(response.access_token))
                             {
                                 accessToken = response.access_token;
@@ -307,7 +344,7 @@ namespace Moomory.Editor.Freesound
                 {
                     Debug.LogWarning("Poll error: " + e.Message);
                 }
-                
+
                 attempts++;
             }
 
@@ -321,7 +358,7 @@ namespace Moomory.Editor.Freesound
         private void DrawSearchSection()
         {
             EditorGUILayout.LabelField("Search Freesound", EditorStyles.boldLabel);
-            
+
             // Search Query textfield mapped to Keyboard Enter
             GUI.SetNextControlName("SearchField");
             searchQuery = EditorGUILayout.TextField("Query", searchQuery);
@@ -370,7 +407,7 @@ namespace Moomory.Editor.Freesound
 
             EditorGUILayout.BeginHorizontal();
             EditorGUILayout.LabelField($"Results: {currentResponse.count} (Page {currentPage})", EditorStyles.boldLabel);
-            
+
             EditorGUI.BeginDisabledGroup(string.IsNullOrEmpty(currentResponse.previous));
             if (GUILayout.Button("< Prev", GUILayout.Width(60)))
             {
@@ -388,18 +425,18 @@ namespace Moomory.Editor.Freesound
                 GUIUtility.ExitGUI();
             }
             EditorGUI.EndDisabledGroup();
-            
+
             EditorGUILayout.EndHorizontal();
-            
+
             scrollPosition = EditorGUILayout.BeginScrollView(scrollPosition);
-            
+
             foreach (var sound in currentResponse.results)
             {
                 EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-                
+
                 string formatText = !string.IsNullOrEmpty(sound.type) ? $" [{sound.type.ToUpper()}]" : "";
                 EditorGUILayout.LabelField($"{sound.name} ({sound.duration:F1}s){formatText}", EditorStyles.boldLabel);
-                
+
                 string tagsStr = sound.tags != null ? string.Join(", ", sound.tags) : "";
                 EditorGUILayout.LabelField(tagsStr, EditorStyles.wordWrappedLabel);
 
@@ -454,21 +491,27 @@ namespace Moomory.Editor.Freesound
                     if (crop.y < 1f) EditorGUI.DrawRect(new Rect(rect.x + (rect.width * crop.y), rect.y, 1, rect.height), Color.cyan);
 
                     // If playing, draw playhead
-                    if (currentlyPlayingId == sound.id && previewSource != null && previewSource.isPlaying && previewSource.clip != null)
+                    if (currentlyPlayingId == sound.id && ((previewSource != null && previewSource.isPlaying) || (ffplayProcess != null && !ffplayProcess.HasExited)))
                     {
-                        float normalizedTime = previewSource.time / previewSource.clip.length;
+                        float progress = 0f;
+                        if (previewSource != null && previewSource.isPlaying && previewSource.clip != null)
+                        {
+                            progress = previewSource.time / previewSource.clip.length;
+                        }
                         
-                        // the normalizedTime is across the entire original clip length
-                        float playheadX = rect.x + (normalizedTime * rect.width);
-                        Rect playheadRect = new Rect(playheadX, rect.y, 2, rect.height);
-                        EditorGUI.DrawRect(playheadRect, Color.red);
+                        if (progress > 0)
+                        {
+                            float playheadX = rect.x + (progress * rect.width);
+                            Rect playheadRect = new Rect(playheadX, rect.y, 2, rect.height);
+                            EditorGUI.DrawRect(playheadRect, Color.red);
+                        }
                     }
                 }
 
                 // Cropping MinMaxSlider
                 if (!cropRanges.ContainsKey(sound.id)) cropRanges[sound.id] = new Vector2(0f, 1f);
                 Vector2 localCrop = cropRanges[sound.id];
-                
+
                 EditorGUILayout.BeginHorizontal();
                 GUIContent cropLabelContent = new GUIContent("Crop Range:", "Left Click on Waveform: Set Start Cut\nRight Click on Waveform: Set End Cut");
                 EditorGUILayout.LabelField(cropLabelContent, GUILayout.Width(75));
@@ -482,13 +525,13 @@ namespace Moomory.Editor.Freesound
                     localCrop.y = endRatio;
                     cropRanges[sound.id] = localCrop;
                 }
-                EditorGUILayout.LabelField($"{startRatio*sound.duration:F1}s - {endRatio*sound.duration:F1}s", GUILayout.Width(90));
+                EditorGUILayout.LabelField($"{startRatio * sound.duration:F1}s - {endRatio * sound.duration:F1}s", GUILayout.Width(90));
                 EditorGUILayout.EndHorizontal();
 
                 EditorGUILayout.BeginHorizontal();
-                
+
                 // Play / Stop Buttons
-                bool isPlayingThis = (currentlyPlayingId == sound.id && previewSource != null && previewSource.isPlaying);
+                bool isPlayingThis = (currentlyPlayingId == sound.id && ((previewSource != null && previewSource.isPlaying) || (ffplayProcess != null && !ffplayProcess.HasExited)));
                 if (isPlayingThis)
                 {
                     if (GUILayout.Button("Stop", GUILayout.Width(80)))
@@ -523,7 +566,7 @@ namespace Moomory.Editor.Freesound
                 EditorGUILayout.EndVertical();
                 EditorGUILayout.Space();
             }
-            
+
             EditorGUILayout.EndScrollView();
         }
 
@@ -538,12 +581,12 @@ namespace Moomory.Editor.Freesound
             waveforms.Clear();
             cropRanges.Clear();
 
-            foreach(var clip in previewCache.Values) { if (clip != null) DestroyImmediate(clip); }
+            foreach (var clip in previewCache.Values) { if (clip != null) DestroyImmediate(clip); }
             previewCache.Clear();
 
             string escapedQuery = UnityWebRequest.EscapeURL(searchQuery);
             string escapedFilter = UnityWebRequest.EscapeURL(searchFilter);
-            
+
             string url = $"https://freesound.org/apiv2/search/text/?query={escapedQuery}&fields=id,name,tags,previews,images,duration,type&page_size={RESULTS_PER_PAGE}&page={currentPage}";
 
             if (!string.IsNullOrEmpty(searchFilter))
@@ -558,11 +601,11 @@ namespace Moomory.Editor.Freesound
                 var asyncOp = req.SendWebRequest();
                 while (!asyncOp.isDone) await Task.Delay(50);
 
-                #if UNITY_2020_1_OR_NEWER
+#if UNITY_2020_1_OR_NEWER
                 if (req.result != UnityWebRequest.Result.Success)
-                #else
+#else
                 if (req.isNetworkError || req.isHttpError)
-                #endif
+#endif
                 {
                     errorMessage = "Error searching: " + req.error;
                 }
@@ -575,7 +618,7 @@ namespace Moomory.Editor.Freesound
                                .Replace("\"preview-hq-ogg\"", "\"preview_hq_ogg\"")
                                .Replace("\"waveform_m\"", "\"waveform_m\"")
                                .Replace("\"waveform_l\"", "\"waveform_l\"");
-                    
+
                     try
                     {
                         currentResponse = JsonUtility.FromJson<FreesoundSearchResponse>(json);
@@ -596,7 +639,7 @@ namespace Moomory.Editor.Freesound
         {
             if (response == null || response.results == null) return;
 
-            foreach(var sound in response.results)
+            foreach (var sound in response.results)
             {
                 if (sound.images != null && !string.IsNullOrEmpty(sound.images.waveform_m))
                 {
@@ -604,12 +647,12 @@ namespace Moomory.Editor.Freesound
                     {
                         var op = req.SendWebRequest();
                         while (!op.isDone) await Task.Delay(50);
-                        
-                        #if UNITY_2020_1_OR_NEWER
+
+#if UNITY_2020_1_OR_NEWER
                         if (req.result == UnityWebRequest.Result.Success)
-                        #else
+#else
                         if (!req.isNetworkError && !req.isHttpError)
-                        #endif
+#endif
                         {
                             Texture2D tex = DownloadHandlerTexture.GetContent(req);
                             waveforms[sound.id] = tex;
@@ -628,6 +671,17 @@ namespace Moomory.Editor.Freesound
                 DestroyImmediate(previewSource.gameObject);
                 previewSource = null;
             }
+
+            if (ffplayProcess != null)
+            {
+                try
+                {
+                    if (!ffplayProcess.HasExited) ffplayProcess.Kill();
+                }
+                catch { }
+                ffplayProcess = null;
+            }
+
             currentlyPlayingId = -1;
             isPreviewLoading = false;
         }
@@ -635,11 +689,49 @@ namespace Moomory.Editor.Freesound
         private async void PlayPreview(FreesoundSound sound)
         {
             StopPreview();
-            
+
             if (sound.previews == null || string.IsNullOrEmpty(sound.previews.preview_hq_ogg)) return;
 
             isPreviewLoading = true;
             currentlyPlayingId = sound.id;
+
+            if (disableUnityAudio)
+            {
+                string ffplayPath = GetFfplayPath();
+                if (string.IsNullOrEmpty(ffplayPath))
+                {
+                    Debug.LogError("[Freesound] ffplay not found. Please check your FFMPEG path settings.");
+                    isPreviewLoading = false;
+                    return;
+                }
+
+                float start = 0f;
+                float duration = sound.duration;
+                if (cropRanges.TryGetValue(sound.id, out Vector2 crop))
+                {
+                    start = crop.x * sound.duration;
+                    duration = (crop.y - crop.x) * sound.duration;
+                }
+
+                string args = $"-nodisp -autoexit -ss {start.ToString(System.Globalization.CultureInfo.InvariantCulture)} -t {duration.ToString(System.Globalization.CultureInfo.InvariantCulture)} -i \"{sound.previews.preview_hq_ogg}\"";
+
+                try
+                {
+                    ffplayProcess = new Process();
+                    ffplayProcess.StartInfo.FileName = ffplayPath;
+                    ffplayProcess.StartInfo.Arguments = args;
+                    ffplayProcess.StartInfo.UseShellExecute = false;
+                    ffplayProcess.StartInfo.CreateNoWindow = true;
+                    ffplayProcess.Start();
+                }
+                catch (Exception e)
+                {
+                    Debug.LogError("[Freesound] Failed to start ffplay: " + e.Message);
+                }
+
+                isPreviewLoading = false;
+                return;
+            }
 
             AudioClip clipToPlay = null;
 
@@ -656,11 +748,11 @@ namespace Moomory.Editor.Freesound
 
                     if (currentlyPlayingId != sound.id) return; // User clicked play on another one
 
-                    #if UNITY_2020_1_OR_NEWER
+#if UNITY_2020_1_OR_NEWER
                     if (req.result == UnityWebRequest.Result.Success)
-                    #else
+#else
                     if (!req.isNetworkError && !req.isHttpError)
-                    #endif
+#endif
                     {
                         clipToPlay = DownloadHandlerAudioClip.GetContent(req);
                         previewCache[sound.id] = clipToPlay;
@@ -673,7 +765,7 @@ namespace Moomory.Editor.Freesound
                 GameObject go = EditorUtility.CreateGameObjectWithHideFlags("FreesoundPreviewAudio", HideFlags.HideAndDontSave);
                 previewSource = go.AddComponent<AudioSource>();
                 previewSource.clip = clipToPlay;
-                
+
                 float endRatio = 1f;
                 // Respect crop ranges
                 if (cropRanges.TryGetValue(sound.id, out Vector2 crop))
@@ -681,13 +773,13 @@ namespace Moomory.Editor.Freesound
                     previewSource.time = crop.x * clipToPlay.length;
                     endRatio = crop.y;
                 }
-                
+
                 previewSource.Play();
-                
+
                 // Stop playing automatically if we surpass crop end
                 MonitorPlayback(clipToPlay.length, endRatio);
             }
-            
+
             isPreviewLoading = false;
         }
 
@@ -731,10 +823,10 @@ namespace Moomory.Editor.Freesound
             string safeName = SanitizeIdentifier(sound.name);
             string origPath = Path.Combine(downloadPath, $"{sound.id}_{safeName}_orig{extension}");
             string finalPath = Path.Combine(downloadPath, $"{sound.id}_{safeName}{extension}");
-            
+
             string absOrigPath = GetAbsolutePath(origPath);
             string absFinalPath = GetAbsolutePath(finalPath);
-            
+
             Directory.CreateDirectory(Path.GetDirectoryName(absOrigPath));
 
             bool isCropped = false;
@@ -754,7 +846,7 @@ namespace Moomory.Editor.Freesound
             try
             {
                 EditorUtility.DisplayProgressBar("Freesound", $"Downloading {(isCropped ? "and cropping " : "")}{sound.name}...", 0f);
-                
+
                 string targetDownloadPath = isCropped ? absOrigPath : absFinalPath;
 
                 using (UnityWebRequest req = UnityWebRequest.Get(url))
@@ -767,18 +859,20 @@ namespace Moomory.Editor.Freesound
                     var handler = new DownloadHandlerFile(targetDownloadPath) { removeFileOnAbort = true };
                     req.downloadHandler = handler;
 
+                    activeDownloads.Add(req);
                     var asyncOp = req.SendWebRequest();
                     while (!asyncOp.isDone)
                     {
                         EditorUtility.DisplayProgressBar("Freesound", $"Downloading {sound.name}...", req.downloadProgress);
                         await Task.Delay(50);
                     }
+                    activeDownloads.Remove(req);
 
-                    #if UNITY_2020_1_OR_NEWER
+#if UNITY_2020_1_OR_NEWER
                     if (req.result != UnityWebRequest.Result.Success)
-                    #else
+#else
                     if (req.isNetworkError || req.isHttpError)
-                    #endif
+#endif
                     {
                         EditorUtility.DisplayDialog("Error", "Failed to download sound: " + req.error, "OK");
                         return;
@@ -789,7 +883,7 @@ namespace Moomory.Editor.Freesound
                 {
                     EditorUtility.DisplayProgressBar("Freesound", $"Cropping {sound.name} with ffmpeg...", 1f);
                     await CropWithFfmpeg(absOrigPath, absFinalPath, startTimestamp, endTimestamp);
-                    
+
                     // Cleanup original uncropped file
                     if (File.Exists(absOrigPath)) File.Delete(absOrigPath);
                     if (File.Exists(absOrigPath + ".meta")) File.Delete(absOrigPath + ".meta");
@@ -817,7 +911,7 @@ namespace Moomory.Editor.Freesound
 
             string args = $"-y -i \"{inputPath}\" -ss {startTime.ToString(System.Globalization.CultureInfo.InvariantCulture)} -to {endTime.ToString(System.Globalization.CultureInfo.InvariantCulture)} \"{outputPath}\"";
 
-            await Task.Run(() => 
+            await Task.Run(() =>
             {
                 try
                 {
@@ -832,7 +926,7 @@ namespace Moomory.Editor.Freesound
                     Process p = new Process { StartInfo = psi };
                     string output = "";
                     string error = "";
-                    
+
                     p.OutputDataReceived += (s, e) => { if (e.Data != null) output += e.Data + "\n"; };
                     p.ErrorDataReceived += (s, e) => { if (e.Data != null) error += e.Data + "\n"; };
 
@@ -866,7 +960,8 @@ namespace Moomory.Editor.Freesound
             {
                 ProcessStartInfo psi = new ProcessStartInfo("ffmpeg", "-version")
                 {
-                    UseShellExecute = false, CreateNoWindow = true
+                    UseShellExecute = false,
+                    CreateNoWindow = true
                 };
                 Process p = Process.Start(psi);
                 p.WaitForExit();
@@ -883,54 +978,55 @@ namespace Moomory.Editor.Freesound
             {
                 EditorUtility.DisplayProgressBar("FFMPEG", "Installing FFMPEG locally (this may take a moment)...", 0f);
                 string url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
-                
+
                 string downloadDir = Path.Combine(Application.temporaryCachePath, "FfmpegInstall");
                 Directory.CreateDirectory(downloadDir);
-                
+
                 string zipPath = Path.Combine(downloadDir, "ffmpeg.zip");
-                
+
                 using (UnityWebRequest req = UnityWebRequest.Get(url))
                 {
                     var handler = new DownloadHandlerFile(zipPath);
                     req.downloadHandler = handler;
-                    
+
                     var asyncOp = req.SendWebRequest();
                     while (!asyncOp.isDone)
                     {
                         EditorUtility.DisplayProgressBar("FFMPEG", "Downloading FFMPEG package...", req.downloadProgress);
                         await Task.Delay(50);
                     }
-                    
-                    #if UNITY_2020_1_OR_NEWER
+
+#if UNITY_2020_1_OR_NEWER
                     if (req.result != UnityWebRequest.Result.Success)
-                    #else
+#else
                     if (req.isNetworkError || req.isHttpError)
-                    #endif
+#endif
                     {
                         EditorUtility.DisplayDialog("Error", "Failed to download FFMPEG", "OK");
                         return;
                     }
                 }
-                
+
                 EditorUtility.DisplayProgressBar("FFMPEG", "Extracting FFMPEG...", 1f);
 
                 string binDestDir = Path.Combine(Application.dataPath, "Editor/FreesoundTool/ffmpeg");
                 Directory.CreateDirectory(binDestDir);
-                
+
                 string extractCmd = $"Expand-Archive -Path '{zipPath}' -DestinationPath '{downloadDir}' -Force";
                 ProcessStartInfo psi = new ProcessStartInfo("powershell", $"-Command \"{extractCmd}\"")
                 {
-                    UseShellExecute = false, CreateNoWindow = true
+                    UseShellExecute = false,
+                    CreateNoWindow = true
                 };
                 Process p = Process.Start(psi);
                 while (!p.HasExited) await Task.Delay(50);
-                
+
                 string[] exes = Directory.GetFiles(downloadDir, "ffmpeg.exe", SearchOption.AllDirectories);
                 if (exes.Length > 0)
                 {
                     string targetExe = Path.Combine(binDestDir, "ffmpeg.exe");
                     File.Copy(exes[0], targetExe, true);
-                    
+
                     ffmpegPath = targetExe;
                     EditorPrefs.SetString(PrefsFfmpegPath, ffmpegPath);
                     Debug.Log($"[Freesound] FFMPEG installed to {targetExe}");
@@ -940,13 +1036,27 @@ namespace Moomory.Editor.Freesound
                 {
                     Debug.LogError("Failed to find ffmpeg.exe inside the extracted zip.");
                 }
-                
-                try { Directory.Delete(downloadDir, true); } catch {}
+
+                try { Directory.Delete(downloadDir, true); } catch { }
             }
             finally
             {
                 EditorUtility.ClearProgressBar();
             }
+        }
+
+        private string GetFfplayPath()
+        {
+            string baseFfmpeg = GetEffectiveFfmpegPath();
+            if (string.IsNullOrEmpty(baseFfmpeg)) return null;
+
+            if (baseFfmpeg == "ffmpeg") return "ffplay"; // Assume in path
+
+            string dir = Path.GetDirectoryName(baseFfmpeg);
+            string ffplay = Path.Combine(dir, "ffplay.exe");
+            if (File.Exists(ffplay)) return ffplay;
+            
+            return null;
         }
 
         private string GetAbsolutePath(string localPath)
